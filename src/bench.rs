@@ -82,7 +82,7 @@ pub struct CommonArgs {
     /// Initial record counts; comma-separated values form a sweep.
     #[arg(long, env = "CRUDEVAL_RECORDS", value_delimiter = ',', default_value = "100K", value_parser = |text: &str| parse_count_flag(text).map(|count| count as u64))]
     pub records: Vec<u64>,
-    /// Worker counts, 0 for every core in the affinity mask; comma-separated values form a sweep.
+    /// Worker counts, 0 for every core in the affinity mask; a sweep.
     #[arg(long, env = "CRUDEVAL_THREADS", value_delimiter = ',', default_value = "0", value_parser = parse_threads_flag)]
     pub threads: Vec<Threads>,
     /// Ordered comma-separated workload names.
@@ -94,10 +94,10 @@ pub struct CommonArgs {
     /// Attempted entries per ordinary workload, as a count or percentage.
     #[arg(long, env = "CRUDEVAL_ENTRIES", default_value = "10%", value_parser = parse_entries_flag)]
     pub entries: EntryBudget,
-    /// Time limit instead of an entry budget, such as 30s or 500ms.
+    /// Time limit instead of an entry budget, like 30s or 500ms.
     #[arg(long, env = "CRUDEVAL_TIME_LIMIT", value_parser = parse_duration_flag)]
     pub time_limit: Option<Duration>,
-    /// Untimed run of each ordinary workload before its timed one, such as 30s; 0s skips it.
+    /// Untimed run of each ordinary workload before its timed one, like 30s; 0s skips it.
     #[arg(long, env = "CRUDEVAL_WARMUP", default_value = "30s", value_parser = |text: &str| match text { "0s" => Ok(Duration::ZERO), _ => parse_duration_flag(text) })]
     pub warmup: Duration,
     /// Binary payload size or range, such as 1KB or 100..1KB.
@@ -110,15 +110,15 @@ pub struct CommonArgs {
     /// Directory for JSON reports.
     #[arg(long, env = "CRUDEVAL_OUTPUT", default_value = "results")]
     pub output: PathBuf,
-    /// Seed for data and per-worker random generators, or `random` to draw one.
+    /// Seed of data and per-worker random generators, or `random` to draw one.
     #[arg(long, env = "CRUDEVAL_SEED", default_value = "42", value_parser = parse_seed_flag)]
     pub seed: Seed,
     /// Requested write durability; adapters report their effective settings.
     #[arg(long, env = "CRUDEVAL_DURABILITY", value_enum, default_value = "none")]
     pub durability: Durability,
     /// Memory the engine may use, page cache included; at most this process's cgroup limit, which is the default.
-    #[arg(long, env = "CRUDEVAL_MEMORY_LIMIT", value_parser = workload::parse_size)]
-    pub memory_limit: Option<Bytes>,
+    #[arg(long, env = "CRUDEVAL_MEMORY_LIMIT", value_parser = |text: &str| workload::parse_size(text).map(|bytes| bytes.0))]
+    pub memory_limit: Option<u64>,
     /// Storage model to exercise.
     #[arg(long, env = "CRUDEVAL_DATA_MODEL", value_enum, default_value = "key-value")]
     pub data_model: DataModel,
@@ -140,7 +140,7 @@ pub struct CommonArgs {
     /// Check payload values and structure, or structure only.
     #[arg(long, env = "CRUDEVAL_VERIFY", value_enum, default_value = "values")]
     pub verify: Verify,
-    /// Record Linux worker hardware counters; requires the perf-counters feature.
+    /// Record worker hardware counters per phase; requires Linux and the perf-counters feature.
     #[arg(long, env = "CRUDEVAL_PERF_COUNTERS", default_value_t = false, value_parser = clap::builder::BoolishValueParser::new())]
     pub perf_counters: bool,
     /// Keep an embedded database open between runs, reopen it, or also drop the page cache.
@@ -367,7 +367,7 @@ pub fn parse_port(text: &str) -> Result<Port> {
 
 /// `parse_count` for clap.
 pub fn parse_count_flag(text: &str) -> Result<usize> {
-    parse_count(text).ok_or_else(|| "expected a positive count".into())
+    parse_count(text).ok_or_else(|| "expected a positive count like 1000 or 10M".into())
 }
 
 /// `parse_threads` for clap, with `0` resolved to every available core.
@@ -549,7 +549,7 @@ fn run_benchmarks(
     eprintln!("- Verify: {}", spell_value(&args.verify));
     eprintln!("- Perf counters: {}", args.perf_counters);
     eprintln!("- Between runs: {}", spell_value(&args.between_runs));
-    let budget = output::Budget::resolve(args.memory_limit.map(|bytes| bytes.0))?.install();
+    let budget = output::Budget::resolve(args.memory_limit)?.install();
     eprintln!("- Cores: {} ({})", budget.cores, budget.cpus);
     eprintln!("- Memory limit: {}", Bytes(budget.memory_limit));
     for (name, value) in backend_settings {
@@ -1883,6 +1883,7 @@ mod tests {
         }
         assert_eq!(parse_duration("10s"), Some(Duration::from_secs(10)));
         assert_eq!(parse_duration("10Ks"), None);
+        assert_eq!(args(&["--memory-limit", "16GB"]).memory_limit, Some(16 << 30));
     }
     #[test]
     fn small_budgets_preserve_insert_uniqueness_and_scan_shards() {

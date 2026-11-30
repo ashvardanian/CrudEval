@@ -154,7 +154,7 @@ pub fn parse_size(text: &str) -> Result<Bytes, String> {
     bytes
         .filter(|&bytes| bytes != 0)
         .map(Bytes)
-        .ok_or_else(|| "expected a size like 4096, 64KB or 1GB".into())
+        .ok_or_else(|| "expected a size like 4096, 64KB or 16GB".into())
 }
 
 /// Parses a payload size like `1KB` or an ascending range like `100..1KB`, each end at least `MIN_VALUE_SIZE`.

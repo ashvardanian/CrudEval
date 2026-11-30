@@ -351,7 +351,7 @@ crud-eval-*
       Key sampling override: uniform, zipf or latest.
   --entries <N|PERCENT>                 10%
       Attempted entries per ordinary phase, a count like 20K or a share of records.
-  --time-limit <DURATION>               unset
+  --time-limit <DURATION>               none
       Time limit per ordinary phase instead of --entries, like 30s or 500ms.
   --warmup <DURATION>                   30s
       Untimed run of each ordinary phase before its timed run; 0s skips it.
@@ -362,10 +362,10 @@ crud-eval-*
   --output <DIR>                        results
       Directory for JSON reports.
   --seed <SEED>                         42
-      Seed for data and per-worker generators, or random.
+      Seed of data and per-worker generators, or random.
   --durability <POLICY>                 none
       Requested write durability: none, buffered or flushed.
-  --memory-limit <SIZE>                 the cgroup's limit
+  --memory-limit <SIZE>                 the cgroup's limit, else all RAM
       Memory the engine may use, page cache included, at most the cgroup's limit; servers get it as their container's.
   --data-model <MODEL>                  key-value
       key-value, documents or graph.
@@ -375,14 +375,14 @@ crud-eval-*
       Ascending, unique keys that ordinals index into: .i32bin, .u64bin or .uuidbin; excludes --key-type.
   --degree <N>                          8
       Outgoing graph degree, capped at the initial population minus one.
-  --calls-per-transaction <N>           unset
+  --calls-per-transaction <N>           none
       Logical operations per transaction; unset leaves boundaries to the adapter.
-  --calls-per-second <RATE>             unset
+  --calls-per-second <RATE>             none
       Aggregate scheduled operations per second across workers.
   --verify <LEVEL>                      values
       values checks payloads and structure, structure skips payload checks.
   --perf-counters                       off
-      Record worker hardware counters; Linux and the perf-counters feature only.
+      Record worker hardware counters per phase; Linux and the perf-counters feature only.
   --between-runs <POLICY>               keep
       keep, reopen, or reopen-and-drop-caches on Linux; embedded engines only.
 ```
