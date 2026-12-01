@@ -19,8 +19,9 @@ use std::{
 use clap::Parser;
 use serde_json::json;
 use ustore::{
-    Arena, CollectionID, Column, DataDirectory, Database, Edge, Engine, Entry, Executor, FieldEntry, IOOptions, Json,
-    LevelDBOptions, Modality, Modification, NVMEOptions, On, RAMOptions, RocksDBOptions, Role, Roles, Status, Text,
+    Arena, BlobsVerbs, CollectionID, Column, DataDirectory, Database, DocsVerbs, Edge, Engine, Entry, Executor,
+    FieldEntry, GraphVerbs, IOOptions, Json, LevelDBOptions, Modality, Modification, NVMEOptions, On, RAMOptions,
+    RocksDBOptions, Role, Roles, Status, StringsVerbs, Text,
 };
 
 use crudeval::{
@@ -71,7 +72,7 @@ fn present<Parent>(
     view: &On<'_, Parent>,
     collection: CollectionID,
     keys: &[ustore::Key],
-    arena: &mut Arena,
+    arena: &mut Arena<'_>,
     rows: &mut Vec<usize, System>,
 ) -> Result<usize> {
     let presences = view.contains(collection, keys, arena).map_err(|e| e.to_string())?;
@@ -84,6 +85,14 @@ fn present<Parent>(
 fn gather_found(keys: &[ustore::Key], rows: &[usize], found: &mut Vec<ustore::Key, System>) {
     found.clear();
     found.extend(rows.iter().map(|&row| keys[row]));
+}
+
+fn data_paths<'a>(path: &'a Path, further: &'a [PathBuf]) -> Result<Vec<&'a str, System>> {
+    let mut paths = Vec::with_capacity_in(1 + further.len(), System);
+    for directory in std::iter::once(path).chain(further.iter().map(PathBuf::as_path)) {
+        paths.push(directory.to_str().ok_or("data directory is not UTF-8")?);
+    }
+    Ok(paths)
 }
 
 /// The collection named `name`, created to hold `modality` when missing.
@@ -102,8 +111,9 @@ fn collection(database: &Database, executor: &Executor, name: &str, modality: Mo
 struct UStoreBackend {
     // Declared before the executor, so it closes before the executor drains.
     database: Database,
-    /// Opens the database; calls run on each worker's own, as one executor runs its calls in order.
-    _executor: Executor,
+    /// Opens and flushes the database, while worker calls run on each session's executor, as one executor runs its
+    /// calls in order.
+    executor: Executor,
     engine: Engine,
     executor_threads: usize,
     data_model: DataModel,
@@ -137,22 +147,18 @@ impl UStoreBackend {
         // The workers split the cores, as RocksDB's background jobs get all of them; with O_DIRECT reads the engine
         // has no page cache to lean on, so its own memory takes the whole limit.
         let executor_threads = (budget.cores / workers).max(1);
-        // Threads outside the opening executor share these channels, so every worker's thread gets one.
-        let io = IOOptions {
-            shared_io_channels: workers,
-            ..IOOptions::default()
-        };
         let (database, executor) = match engine {
             Engine::NVME => {
-                let executor = Executor::for_nvme(1, &io).map_err(|e| e.to_string())?;
+                let paths = data_paths(path, further)?;
+                let executor = Executor::for_nvme(1, &IOOptions::default(), &paths, &[]).map_err(|e| e.to_string())?;
                 let manifest = format!("{directory}/crudeval.ustore.json");
-                let mut data_directories = Vec::with_capacity(further.len());
-                for directory in further {
-                    data_directories.push(DataDirectory {
-                        path: directory.to_str().ok_or("data directory is not UTF-8")?,
+                let data_directories: Vec<DataDirectory<'_>> = paths[1..]
+                    .iter()
+                    .map(|&directory| DataDirectory {
+                        path: directory,
                         max_bytes: 0,
-                    });
-                }
+                    })
+                    .collect();
                 let options = NVMEOptions {
                     data_directories: &data_directories,
                     executor: Some(&executor),
@@ -212,7 +218,7 @@ impl UStoreBackend {
         };
         Ok(Self {
             database,
-            _executor: executor,
+            executor,
             engine,
             executor_threads,
             data_model,
@@ -267,11 +273,16 @@ impl Backend for UStoreBackend {
     }
     fn session(&self) -> Result<Box<dyn BackendSession + '_, System>> {
         let executor = match self.engine {
-            Engine::NVME => Executor::for_nvme(self.executor_threads, &IOOptions::default()),
+            Engine::NVME => Executor::for_nvme(
+                self.executor_threads,
+                &IOOptions::default(),
+                &data_paths(&self.path, &self.further)?,
+                &[],
+            ),
             _ => Executor::for_ram(&[], self.executor_threads),
         }
         .map_err(|e| e.to_string())?;
-        let arena = || Arena::new_in(&executor).map_err(|e| e.to_string());
+        let arena = || Arena::new().map_err(|e| e.to_string());
         Ok(Box::new_in(
             UStoreSession {
                 backend: self,
@@ -293,7 +304,7 @@ impl Backend for UStoreBackend {
         ))
     }
     fn flush(&self) -> Result<()> {
-        self.database.flush().map_err(|e| e.to_string())
+        self.head(&self.executor).flush().map_err(|e| e.to_string())
     }
     fn disk_bytes(&self) -> Result<u64> {
         std::iter::once(&self.path)
@@ -308,8 +319,8 @@ struct UStoreSession<'a> {
     keys: Vec<ustore::Key, System>,
     found: Vec<ustore::Key, System>,
     rows: Vec<usize, System>,
-    arena: Arena,
-    values_arena: Arena,
+    arena: Arena<'static>,
+    values_arena: Arena<'static>,
     columns: [Column<'static>; 2],
     texts: Vec<u8, System>,
     ends: Vec<usize, System>,
@@ -637,15 +648,13 @@ impl GraphSession for UStoreSession<'_> {
         self.stage_vertices(keys, values)?;
         let entries = self.version_entries();
         let backend = self.backend;
-        let mut transaction = backend.database.transaction().map_err(|e| e.to_string())?;
-        {
-            let view = transaction.on(&self.executor);
-            view.graph_write_edges(backend.edges, self.edges.as_slice(), ustore::Durability::Buffered)
-                .map_err(|e| e.to_string())?;
-            view.write(backend.records, entries.as_slice(), ustore::Durability::Buffered)
-                .map_err(|e| e.to_string())?;
-        }
-        transaction.commit(backend.writes).map_err(|e| e.to_string())?;
+        let transaction = backend.database.transaction().map_err(|e| e.to_string())?;
+        let view = transaction.on(&self.executor);
+        view.graph_write_edges(backend.edges, self.edges.as_slice(), ustore::Durability::Buffered)
+            .map_err(|e| e.to_string())?;
+        view.write(backend.records, entries.as_slice(), ustore::Durability::Buffered)
+            .map_err(|e| e.to_string())?;
+        view.commit(backend.writes).map_err(|e| e.to_string())?;
         Ok(keys.len())
     }
     /// Writes at the head, since nothing reads during a load and its batches outgrow a transaction's buffer.
@@ -669,76 +678,70 @@ impl GraphSession for UStoreSession<'_> {
         }
         self.stage(keys);
         let backend = self.backend;
-        let mut transaction = backend.database.transaction().map_err(|e| e.to_string())?;
-        let count = {
-            let view = transaction.on(&self.executor);
-            let count = present(&view, backend.records, &self.keys, &mut self.arena, &mut self.rows)?;
-            gather_found(&self.keys, &self.rows, &mut self.found);
-            let neighborhoods = view
-                .graph_read_edges(
-                    backend.edges,
-                    self.found.as_slice(),
-                    Roles::Every(Role::Source),
-                    &mut self.values_arena,
-                )
-                .map_err(|e| e.to_string())?;
-            self.stale.clear();
-            for run in neighborhoods.iter() {
-                self.stale.extend(
-                    run.unwrap_or_default()
-                        .iter()
-                        .filter(|edge| edge.id == slot_key(0))
-                        .copied(),
-                );
-            }
-            self.edges.clear();
-            self.versions.clear();
-            for &row in &self.rows {
-                let patch = &patches[row];
-                if let Some(neighbor) = patch.neighbor {
-                    self.edges
-                        .push(Edge::with_id(self.keys[row], to_store(&neighbor), slot_key(0)));
-                }
-                self.versions.push(patch.version.to_le_bytes());
-            }
-            let mut entries = Vec::with_capacity_in(count, System);
-            entries.extend(
-                self.found
+        let transaction = backend.database.transaction().map_err(|e| e.to_string())?;
+        let view = transaction.on(&self.executor);
+        let count = present(&view, backend.records, &self.keys, &mut self.arena, &mut self.rows)?;
+        gather_found(&self.keys, &self.rows, &mut self.found);
+        let neighborhoods = view
+            .graph_read_edges(
+                backend.edges,
+                self.found.as_slice(),
+                Roles::Every(Role::Source),
+                &mut self.values_arena,
+            )
+            .map_err(|e| e.to_string())?;
+        self.stale.clear();
+        for run in neighborhoods.iter() {
+            self.stale.extend(
+                run.unwrap_or_default()
                     .iter()
-                    .zip(&self.versions)
-                    .map(|(&key, version)| Entry::new(key, version)),
+                    .filter(|edge| edge.id == slot_key(0))
+                    .copied(),
             );
-            view.graph_remove_edges(backend.edges, self.stale.as_slice(), ustore::Durability::Buffered)
-                .map_err(|e| e.to_string())?;
-            view.graph_write_edges(backend.edges, self.edges.as_slice(), ustore::Durability::Buffered)
-                .map_err(|e| e.to_string())?;
-            view.write(backend.records, entries.as_slice(), ustore::Durability::Buffered)
-                .map_err(|e| e.to_string())?;
-            count
-        };
-        transaction.commit(backend.writes).map_err(|e| e.to_string())?;
+        }
+        self.edges.clear();
+        self.versions.clear();
+        for &row in &self.rows {
+            let patch = &patches[row];
+            if let Some(neighbor) = patch.neighbor {
+                self.edges
+                    .push(Edge::with_id(self.keys[row], to_store(&neighbor), slot_key(0)));
+            }
+            self.versions.push(patch.version.to_le_bytes());
+        }
+        let mut entries = Vec::with_capacity_in(count, System);
+        entries.extend(
+            self.found
+                .iter()
+                .zip(&self.versions)
+                .map(|(&key, version)| Entry::new(key, version)),
+        );
+        view.graph_remove_edges(backend.edges, self.stale.as_slice(), ustore::Durability::Buffered)
+            .map_err(|e| e.to_string())?;
+        view.graph_write_edges(backend.edges, self.edges.as_slice(), ustore::Durability::Buffered)
+            .map_err(|e| e.to_string())?;
+        view.write(backend.records, entries.as_slice(), ustore::Durability::Buffered)
+            .map_err(|e| e.to_string())?;
+        view.commit(backend.writes).map_err(|e| e.to_string())?;
         Ok(count)
     }
     fn delete(&mut self, keys: &[Key]) -> Result<usize> {
         self.stage(keys);
         let backend = self.backend;
-        let mut transaction = backend.database.transaction().map_err(|e| e.to_string())?;
-        let count = {
-            let view = transaction.on(&self.executor);
-            let count = present(&view, backend.records, &self.keys, &mut self.arena, &mut self.rows)?;
-            gather_found(&self.keys, &self.rows, &mut self.found);
-            view.remove(backend.records, self.found.as_slice(), ustore::Durability::Buffered)
-                .map_err(|e| e.to_string())?;
-            view.graph_remove_vertices(
-                backend.edges,
-                self.found.as_slice(),
-                Roles::Every(Role::Any),
-                ustore::Durability::Buffered,
-            )
+        let transaction = backend.database.transaction().map_err(|e| e.to_string())?;
+        let view = transaction.on(&self.executor);
+        let count = present(&view, backend.records, &self.keys, &mut self.arena, &mut self.rows)?;
+        gather_found(&self.keys, &self.rows, &mut self.found);
+        view.remove(backend.records, self.found.as_slice(), ustore::Durability::Buffered)
             .map_err(|e| e.to_string())?;
-            count
-        };
-        transaction.commit(backend.writes).map_err(|e| e.to_string())?;
+        view.graph_remove_vertices(
+            backend.edges,
+            self.found.as_slice(),
+            Roles::Every(Role::Any),
+            ustore::Durability::Buffered,
+        )
+        .map_err(|e| e.to_string())?;
+        view.commit(backend.writes).map_err(|e| e.to_string())?;
         Ok(count)
     }
     fn range_read(
