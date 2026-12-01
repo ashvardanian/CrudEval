@@ -18,7 +18,7 @@ pub use crate::backend::{
 };
 
 /// Version of the report layout, bumped when a field changes meaning.
-const REPORT_SCHEMA_VERSION: u32 = 2;
+const REPORT_SCHEMA_VERSION: u32 = 3;
 /// Version of the adapters' observable behaviour, recorded in each report.
 const ADAPTER_REVISION: u32 = 2;
 /// Version of the data-directory identity, bumped when its inputs change.
@@ -96,9 +96,11 @@ pub struct CommonArgs {
     pub entries: EntryBudget,
     /// Time limit instead of an entry budget, like 30s or 500ms.
     #[arg(long, env = "CRUDEVAL_TIME_LIMIT", value_parser = parse_duration_flag)]
+    #[serde(skip)]
     pub time_limit: Option<Duration>,
     /// Untimed run of each ordinary workload before its timed one, like 30s; 0s skips it.
     #[arg(long, env = "CRUDEVAL_WARMUP", default_value = "30s", value_parser = |text: &str| match text { "0s" => Ok(Duration::ZERO), _ => parse_duration_flag(text) })]
+    #[serde(skip)]
     pub warmup: Duration,
     /// Binary payload size or range, such as 1KB or 100..1KB.
     #[arg(long, env = "CRUDEVAL_VALUE_SIZE", default_value = "1KB", value_parser = workload::parse_value_size)]
@@ -635,6 +637,14 @@ fn run_benchmarks(
                 .config
                 .insert("key_bytes".into(), config.key_width()?.size().into());
             report.config.insert("adapter_revision".into(), ADAPTER_REVISION.into());
+            if let Some(time_limit) = args.time_limit {
+                report
+                    .config
+                    .insert("time_limit".into(), spell_duration(time_limit).into());
+            }
+            report
+                .config
+                .insert("warmup".into(), spell_duration(args.warmup).into());
             report.config.insert(
                 "latency_scope".into(),
                 "attempted calls, including failures and rolled-back transactions".into(),
@@ -2003,6 +2013,24 @@ mod tests {
         args.output = temp.path().join("results");
         run(args.clone(), (), &[], |_, _| Ok(Box::new_in(backend.clone(), System))).unwrap();
         assert_eq!(backend.rows.lock().unwrap().len(), 8);
+        let first_path = std::fs::read_dir(&args.output).unwrap().next().unwrap().unwrap().path();
+        let report: serde_json::Value = serde_json::from_slice(&std::fs::read(&first_path).unwrap()).unwrap();
+        assert_eq!(report["schema_version"], 3);
+        assert_eq!(report["config"]["warmup"], "0s");
+        assert!(report["config"].get("time_limit").is_none());
+        assert!(report["workload"].get("warmup").is_none() && report["workload"].get("time_limit").is_none());
+        let mut limited = args.clone();
+        limited.time_limit = Some(Duration::from_millis(10));
+        run(limited, (), &[], |_, _| Ok(Box::new_in(Memory::default(), System))).unwrap();
+        assert_eq!(std::fs::read_dir(&args.output).unwrap().count(), 2);
+        let limited_path = std::fs::read_dir(&args.output)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path != &first_path)
+            .unwrap();
+        let report: serde_json::Value = serde_json::from_slice(&std::fs::read(limited_path).unwrap()).unwrap();
+        assert_eq!(report["config"]["time_limit"], "10ms");
+        assert!(report["workload"].get("time_limit").is_none());
         args.calls_per_second = Some(0.01);
         let keys = KeySpace::new(8);
         let started = Instant::now();

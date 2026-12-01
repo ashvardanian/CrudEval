@@ -503,6 +503,7 @@ The key reservation lock protects publication of committed keys; an uncommitted 
 SQLite's coordinator lock covers checkpointing outside timed CRUD operations.
 
 Schema 2 reports record attempted operation latency and successful committed throughput separately.
+Schema 3 reports record `time_limit` and `warmup` in `config`, spelled like their flags, such as `30s` or `500ms`, and leave `time_limit` out when it is unset.
 Plots separate schema versions so their different measurement semantics cannot be silently combined.
 
 ## Benchmark Pitfalls

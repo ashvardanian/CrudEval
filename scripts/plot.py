@@ -21,6 +21,50 @@ THEME = {
 }
 
 
+def duration(report, *names):
+    """A duration a report records under one of `names`, in its config or an older schema's workload."""
+    sources = (report.get("config") or {}, report.get("workload") or {})
+    value = next(
+        (source[name] for source in sources for name in names if source.get(name)), None
+    )
+    if isinstance(value, dict):
+        milliseconds = value["secs"] * 1000 + value["nanos"] // 1_000_000
+        seconds, remainder = divmod(milliseconds, 1000)
+        return f"{milliseconds}ms" if remainder else f"{seconds}s"
+    return value
+
+
+def time_limit(report):
+    """The run's time limit, or None when its report records none."""
+    return duration(report, "time_limit", "duration")
+
+
+def warmup(report):
+    """The run's warmup, or None when its report records none."""
+    return duration(report, "warmup")
+
+
+def series(report, path):
+    """The parts that tell a run's bars apart: schema, backend, model, records, threads, timing and report."""
+    workload = report["workload"]
+    return (
+        report["schema_version"],
+        report["config"]["backend"],
+        workload["data_model"],
+        workload["records"][0],
+        workload["threads"][0],
+        time_limit(report),
+        warmup(report),
+        path.stem.rsplit("-", 1)[-1][:6],
+    )
+
+
+def label(schema, backend, model, records, threads, limit, warm, digest):
+    bound = f" · {limit} limit" if limit else ""
+    started = f" · {warm} warmup" if warm else ""
+    return f"schema {schema} · {backend} · {model} · {records:,} records · {threads} threads{bound}{started} · {digest}"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reports", type=Path)
@@ -32,13 +76,12 @@ def main():
     rows = []
     for path in paths:
         report = json.loads(path.read_text())
-        if report.get("schema_version") not in (1, 2):
+        if report.get("schema_version") not in (1, 2, 3):
             raise ValueError(f"Unsupported report schema: {path}")
         version = report["schema_version"]
         config = report["workload"]
-        label = f"schema {version} · {report['config']['backend']} · {config['data_model']} · {config['records'][0]:,} records · {config['threads'][0]} threads · {path.stem.rsplit('-', 1)[-1][:6]}"
         rows.extend(
-            (label, f"schema {version} / {config['data_model']}", phase)
+            (series(report, path), f"schema {version} / {config['data_model']}", phase)
             for phase in report["phases"]
             if phase["status"] == "completed"
         )
@@ -102,8 +145,8 @@ def main():
         )
         for axis, (model, workload) in zip(axes[:, 0], workloads):
             selected = [
-                (label, value(phase))
-                for label, row_model, phase in rows
+                (label(*key), value(phase))
+                for key, row_model, phase in rows
                 if row_model == model and phase["workload"] == workload
             ]
             labels, values = zip(*selected)
