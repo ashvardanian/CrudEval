@@ -54,7 +54,8 @@ pub enum EntryBudget {
 }
 
 impl EntryBudget {
-    fn entries(self, records: u64) -> u64 {
+    /// Resolves the entry budget against the initial record count.
+    pub fn entries(self, records: u64) -> u64 {
         match self {
             Self::Count(count) => count,
             Self::Percent(percent) => ((records as f64 * percent / 100.0).ceil() as u64).max(1),

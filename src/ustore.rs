@@ -31,11 +31,19 @@ use crudeval::{
         GraphPatch, GraphSession, Key, KeysOutput, RecordInput, RecordOutput, Result, TransactionSession, VertexRef,
         CONFLICT,
     },
-    output, run, workload, Bytes, CommonArgs,
+    output, run,
+    workload::{self, Operation},
+    Bytes, CommonArgs,
 };
 
 /// Deltas a transaction may buffer, the engine's ceiling; only a transaction's bytes are taken up front.
 const TRANSACTION_MAX_DELTAS: usize = 1 << 20;
+/// Bytes a transaction may buffer, the engine's ceiling.
+const TRANSACTION_MAX_BYTES: u64 = 256 << 20;
+/// Bytes a transaction buffers by default, the floor a sized buffer never goes below.
+const TRANSACTION_DEFAULT_BYTES: u64 = 4 << 20;
+/// Encoded bytes per half-edge in the NVMe engine's graph transaction buffer; a delete's incoming edges go unbounded.
+const HALF_EDGE_BYTES: u64 = 48;
 
 #[derive(Parser)]
 struct Cli {
@@ -96,6 +104,57 @@ fn gather_found(keys: &[ustore::Key], rows: &[usize], found: &mut Vec<ustore::Ke
     found.extend(rows.iter().map(|&row| keys[row]));
 }
 
+/// Bytes the run's largest NVMe graph write buffers in one transaction, or zero for the engine's default.
+fn transaction_bytes(args: &CommonArgs, engine: Engine) -> Result<u64> {
+    if args.data_model != DataModel::Graph || engine != Engine::NVME {
+        return Ok(0);
+    }
+    let records = args.records[0];
+    let workers = args.threads[0].0.get() as u64;
+    let load_per_worker = records.div_ceil(workers);
+    let insert_per_worker = if args.warmup.is_zero() && args.time_limit.is_none() {
+        args.entries.entries(records).div_ceil(workers)
+    } else {
+        u64::MAX
+    };
+    let mut vertices = 0;
+    let mut largest = "";
+    for workload in &args.workloads {
+        for &(operation, _) in &workload.operations {
+            let batch = match operation {
+                Operation::BulkLoad => (workload.batch_size as u64).min(load_per_worker),
+                Operation::Insert if workload.operations.len() > 1 => 1,
+                Operation::Insert => (workload.batch_size as u64).min(insert_per_worker),
+                Operation::Update | Operation::ReadModifyWrite | Operation::Delete => workload.batch_size as u64,
+                _ => 0,
+            };
+            if batch > vertices {
+                (vertices, largest) = (batch, workload.name.as_str());
+            }
+        }
+    }
+    let degree = (args.degree as u64).min(records.saturating_sub(1));
+    let edges = vertices.checked_mul(degree);
+    // The graph collection groups half-edges under each endpoint's key.
+    let deltas = edges.and_then(|edges| vertices.checked_mul(2)?.checked_add(edges.min(records)));
+    let bytes = edges
+        .and_then(|edges| edges.checked_mul(2)?.checked_mul(HALF_EDGE_BYTES))
+        .and_then(|bytes| bytes.checked_add(vertices.checked_mul(size_of::<u64>() as u64)?));
+    match (deltas, bytes) {
+        (Some(deltas), Some(bytes)) if deltas <= TRANSACTION_MAX_DELTAS as u64 && bytes <= TRANSACTION_MAX_BYTES => {
+            Ok(if bytes <= TRANSACTION_DEFAULT_BYTES { 0 } else { bytes })
+        }
+        _ => {
+            let per_vertex_bytes = 2 * degree * HALF_EDGE_BYTES + size_of::<u64>() as u64;
+            let fitting = (TRANSACTION_MAX_BYTES / per_vertex_bytes).min(TRANSACTION_MAX_DELTAS as u64 / (2 + degree));
+            Err(format!(
+                "{largest} writes {vertices} vertices at degree {degree} per call, past one UStore transaction; \
+                 lower its batch to {fitting} or fewer"
+            ))
+        }
+    }
+}
+
 fn data_paths<'a>(path: &'a Path, further: &'a [PathBuf]) -> Result<Vec<&'a str, System>> {
     let mut paths = Vec::with_capacity_in(1 + further.len(), System);
     for directory in std::iter::once(path).chain(further.iter().map(PathBuf::as_path)) {
@@ -149,6 +208,7 @@ impl UStoreBackend {
         durability: Durability,
         workers: usize,
         memory_runs: Option<Bytes>,
+        transaction_max_bytes: u64,
     ) -> Result<Self> {
         std::fs::create_dir_all(path).map_err(|e| e.to_string())?;
         let directory = path.to_str().ok_or("data directory is not UTF-8")?;
@@ -172,6 +232,7 @@ impl UStoreBackend {
                     data_directories: &data_directories,
                     executor: Some(&executor),
                     transaction_max_deltas: TRANSACTION_MAX_DELTAS,
+                    transaction_max_bytes,
                     memory_limit: budget.memory_limit,
                     collection_memory_runs_max_bytes: memory_runs.map_or(0, |bytes| bytes.0),
                     collection_memory_runs_max_deltas: memory_runs.map_or(0, |bytes| (bytes.0 / 256) as usize),
@@ -818,6 +879,14 @@ fn main() -> Result<()> {
             cli.memory_runs.map_or("default".into(), |bytes| bytes.to_string()),
         ),
     ];
+    let mut config = cli.common.clone();
+    for &records in &cli.common.records {
+        config.records[0] = records;
+        for &threads in &cli.common.threads {
+            config.threads[0] = threads;
+            transaction_bytes(&config, cli.engine)?;
+        }
+    }
     run(
         cli.common,
         json!({"engine": cli.engine.to_string(), "memory_runs": cli.memory_runs}),
@@ -832,6 +901,7 @@ fn main() -> Result<()> {
                     args.durability,
                     args.threads[0].0.get(),
                     cli.memory_runs,
+                    transaction_bytes(args, cli.engine)?,
                 )?,
                 System,
             ))
@@ -844,7 +914,30 @@ mod tests {
     use super::*;
 
     fn opened(engine: Engine, data_model: DataModel, directory: &tempfile::TempDir) -> UStoreBackend {
-        UStoreBackend::open(directory.path(), &[], engine, data_model, Durability::None, 1, None).unwrap()
+        UStoreBackend::open(directory.path(), &[], engine, data_model, Durability::None, 1, None, 0).unwrap()
+    }
+
+    #[test]
+    fn transaction_bytes_cover_the_largest_nvme_batch() {
+        let sized = |engine: Engine, workload: &str, records: &str| {
+            let argv = [
+                "test",
+                "--data-model",
+                "graph",
+                "--threads",
+                "1",
+                "--workloads",
+                workload,
+                "--records",
+                records,
+            ];
+            transaction_bytes(&Cli::parse_from(argv).common, engine)
+        };
+        assert_eq!(sized(Engine::RAM, "bulk-load-100K", "2M"), Ok(0));
+        assert_eq!(sized(Engine::NVME, "batch-insert-1", "100K"), Ok(0));
+        assert_eq!(sized(Engine::NVME, "bulk-load-10K", "100K"), Ok(7_760_000));
+        assert_eq!(sized(Engine::NVME, "bulk-load-100K", "2M"), Ok(77_600_000));
+        assert!(sized(Engine::NVME, "bulk-load-600K", "2M").is_err());
     }
 
     #[test]
@@ -867,6 +960,7 @@ mod tests {
             Durability::None,
             1,
             None,
+            0,
         )
         .unwrap();
         crudeval::assert_backend_contract!(&backend);
@@ -896,6 +990,7 @@ mod tests {
             Durability::None,
             1,
             None,
+            0,
         );
         assert!(leveldb.is_err());
     }
