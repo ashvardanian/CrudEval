@@ -29,6 +29,7 @@ use crudeval::{
         directory_bytes, Backend, BackendCapabilities, BackendSession, BatchMode, DataModel, DocumentInput,
         DocumentOutput, DocumentPatch, DocumentRef, DocumentSession, Durability, GraphEdge, GraphInput, GraphOutput,
         GraphPatch, GraphSession, Key, KeysOutput, RecordInput, RecordOutput, Result, TransactionSession, VertexRef,
+        CONFLICT,
     },
     output, run, workload, Bytes, CommonArgs,
 };
@@ -75,10 +76,18 @@ fn present<Parent>(
     arena: &mut Arena<'_>,
     rows: &mut Vec<usize, System>,
 ) -> Result<usize> {
-    let presences = view.contains(collection, keys, arena).map_err(|e| e.to_string())?;
+    let presences = view.contains(collection, keys, arena).map_err(failure)?;
     rows.clear();
     rows.extend((0..keys.len()).filter(|&row| presences.get(row)));
     Ok(rows.len())
+}
+
+/// Spells a transaction conflict as `CONFLICT`, so the runner counts the call aborted rather than failed.
+fn failure(error: ustore::Error) -> String {
+    match error.status {
+        Status::WriteConflict | Status::ReadConflict | Status::PhantomConflict => CONFLICT.into(),
+        _ => error.to_string(),
+    }
 }
 
 /// Copies the `rows` of `keys` into `found`.
@@ -648,13 +657,13 @@ impl GraphSession for UStoreSession<'_> {
         self.stage_vertices(keys, values)?;
         let entries = self.version_entries();
         let backend = self.backend;
-        let transaction = backend.database.transaction().map_err(|e| e.to_string())?;
+        let transaction = backend.database.transaction().map_err(failure)?;
         let view = transaction.on(&self.executor);
         view.graph_write_edges(backend.edges, self.edges.as_slice(), ustore::Durability::Buffered)
-            .map_err(|e| e.to_string())?;
+            .map_err(failure)?;
         view.write(backend.records, entries.as_slice(), ustore::Durability::Buffered)
-            .map_err(|e| e.to_string())?;
-        view.commit(backend.writes).map_err(|e| e.to_string())?;
+            .map_err(failure)?;
+        view.commit(backend.writes).map_err(failure)?;
         Ok(keys.len())
     }
     /// Writes at the head, since nothing reads during a load and its batches outgrow a transaction's buffer.
@@ -678,7 +687,7 @@ impl GraphSession for UStoreSession<'_> {
         }
         self.stage(keys);
         let backend = self.backend;
-        let transaction = backend.database.transaction().map_err(|e| e.to_string())?;
+        let transaction = backend.database.transaction().map_err(failure)?;
         let view = transaction.on(&self.executor);
         let count = present(&view, backend.records, &self.keys, &mut self.arena, &mut self.rows)?;
         gather_found(&self.keys, &self.rows, &mut self.found);
@@ -689,7 +698,7 @@ impl GraphSession for UStoreSession<'_> {
                 Roles::Every(Role::Source),
                 &mut self.values_arena,
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(failure)?;
         self.stale.clear();
         for run in neighborhoods.iter() {
             self.stale.extend(
@@ -717,31 +726,31 @@ impl GraphSession for UStoreSession<'_> {
                 .map(|(&key, version)| Entry::new(key, version)),
         );
         view.graph_remove_edges(backend.edges, self.stale.as_slice(), ustore::Durability::Buffered)
-            .map_err(|e| e.to_string())?;
+            .map_err(failure)?;
         view.graph_write_edges(backend.edges, self.edges.as_slice(), ustore::Durability::Buffered)
-            .map_err(|e| e.to_string())?;
+            .map_err(failure)?;
         view.write(backend.records, entries.as_slice(), ustore::Durability::Buffered)
-            .map_err(|e| e.to_string())?;
-        view.commit(backend.writes).map_err(|e| e.to_string())?;
+            .map_err(failure)?;
+        view.commit(backend.writes).map_err(failure)?;
         Ok(count)
     }
     fn delete(&mut self, keys: &[Key]) -> Result<usize> {
         self.stage(keys);
         let backend = self.backend;
-        let transaction = backend.database.transaction().map_err(|e| e.to_string())?;
+        let transaction = backend.database.transaction().map_err(failure)?;
         let view = transaction.on(&self.executor);
         let count = present(&view, backend.records, &self.keys, &mut self.arena, &mut self.rows)?;
         gather_found(&self.keys, &self.rows, &mut self.found);
         view.remove(backend.records, self.found.as_slice(), ustore::Durability::Buffered)
-            .map_err(|e| e.to_string())?;
+            .map_err(failure)?;
         view.graph_remove_vertices(
             backend.edges,
-            self.found.as_slice(),
+            self.keys.as_slice(),
             Roles::Every(Role::Any),
             ustore::Durability::Buffered,
         )
-        .map_err(|e| e.to_string())?;
-        view.commit(backend.writes).map_err(|e| e.to_string())?;
+        .map_err(failure)?;
+        view.commit(backend.writes).map_err(failure)?;
         Ok(count)
     }
     fn range_read(

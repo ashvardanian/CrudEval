@@ -440,7 +440,7 @@ Dropping the page cache requires Linux permissions and affects the whole host.
 It does not provide a separate process or machine for each phase.
 
 Reports are rewritten atomically after each phase.
-They contain the machine, requested configuration, engine metadata, capabilities, completed/skipped/failed phases, successful entries, missing entries, errors, processed bytes, and disk size.
+They contain the machine, requested configuration, engine metadata, capabilities, completed/skipped/failed phases, successful entries, missing entries, aborted entries, errors, processed bytes, and disk size.
 Latency is recorded in nanoseconds with p50, p90, p99, p99.9, and maximum per operation.
 The timeline counts successful entries when published, after commit for grouped transactions.
 Flush/checkpoint time is reported separately from workload time.
@@ -450,7 +450,10 @@ These snapshots are not interval-average server measurements.
 Optional `--perf-counters` requires a Linux build with the `perf-counters` feature and kernel permission to open hardware counters.
 Counters cover worker threads, excluding background engine threads and server processes.
 Missing results, failed operations, and corrupted values are distinct; failed measured phases preserve their report and produce a nonzero exit status.
-A short range near the end of the keyspace can legitimately contribute missing entries; full scans require complete coverage.
+A call that loses to a concurrent transaction writes nothing and counts its entries as aborted, and the phase continues; the summary line prints the aborted share of attempted entries.
+An aborted insert leaves its keys unwritten and an aborted delete leaves its keys alive, and the data directory's manifest keeps both across runs.
+On backends with transactions, under `--calls-per-transaction`, a conflict on any call or on the commit rolls back and aborts its whole group.
+A short range near the end of the keyspace can legitimately contribute missing entries; full scans require complete coverage, except for the keys of aborted inserts, which they count as missing.
 
 ```sh
 uv run scripts/plot.py results/ --output plots/

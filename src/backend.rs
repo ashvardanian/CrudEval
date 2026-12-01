@@ -10,6 +10,8 @@ use serde_json::Value;
 
 pub type Key = uuid::Uuid;
 pub type Result<T> = std::result::Result<T, String>;
+/// The error of a call a concurrent transaction beat, which wrote nothing; the runner counts it aborted.
+pub const CONFLICT: &str = "a concurrent transaction conflicted";
 
 /// How record ordinals become keys, and how wide engines store them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum, Serialize, Deserialize)]

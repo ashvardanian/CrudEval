@@ -1,7 +1,7 @@
 //! Seeded key sampling, commit-gated key allocation, and verifiable binary values.
 
 use std::{
-    alloc::System,
+    alloc::{Allocator, System},
     fs::File,
     ops::{Range, RangeInclusive},
     path::{Path, PathBuf},
@@ -277,11 +277,13 @@ struct Reservations {
     pending: Vec<Option<u64>, System>,
 }
 
-/// Published keys include only contiguous, successfully committed insert reservations.
+/// Tracks resolved insert reservations and the exceptions left by aborted mutations.
 pub struct KeySpace {
     floor: AtomicU64,
     acknowledged: AtomicU64,
     reservations: Mutex<Reservations>,
+    aborted: Mutex<Vec<Range<u64>, System>>,
+    survivors: Mutex<Vec<Range<u64>, System>>,
 }
 
 impl KeySpace {
@@ -293,14 +295,18 @@ impl KeySpace {
                 next: initial,
                 pending: Vec::new_in(System),
             }),
+            aborted: Mutex::new(Vec::new_in(System)),
+            survivors: Mutex::new(Vec::new_in(System)),
         }
     }
-    pub fn restore(live: Range<u64>) -> Result<Self, String> {
+    pub fn restore(live: Range<u64>, aborted: &[Range<u64>], survivors: &[Range<u64>]) -> Result<Self, String> {
         if live.start > live.end {
             return Err("invalid persisted key range".into());
         }
         let keys = Self::new(live.end);
         keys.floor.store(live.start, Ordering::Relaxed);
+        keys.aborted.lock().unwrap().extend_from_slice(aborted);
+        keys.survivors.lock().unwrap().extend_from_slice(survivors);
         Ok(keys)
     }
     pub fn live(&self) -> Range<u64> {
@@ -336,6 +342,27 @@ impl KeySpace {
             .unwrap_or(state.next);
         self.acknowledged.store(end, Ordering::Release);
         Ok(())
+    }
+    /// Publishes `worker`'s reservation like `acknowledge`, recording `ranges` as never written.
+    pub fn abort(&self, worker: usize, ranges: &[Range<u64>]) -> Result<(), String> {
+        self.aborted.lock().unwrap().extend_from_slice(ranges);
+        self.acknowledge(worker)
+    }
+    /// Records deleted `ranges` a conflict left alive below the floor.
+    pub fn survive(&self, ranges: &[Range<u64>]) {
+        self.survivors.lock().unwrap().extend_from_slice(ranges);
+    }
+    /// Replaces `output` with the ranges aborted inserts left unwritten, sorted by start.
+    pub fn aborted<A: Allocator>(&self, output: &mut Vec<Range<u64>, A>) {
+        output.clear();
+        output.extend_from_slice(&self.aborted.lock().unwrap());
+        output.sort_unstable_by_key(|range| range.start);
+    }
+    /// Replaces `output` with the ranges aborted deletes left alive, sorted by start.
+    pub fn survivors<A: Allocator>(&self, output: &mut Vec<Range<u64>, A>) {
+        output.clear();
+        output.extend_from_slice(&self.survivors.lock().unwrap());
+        output.sort_unstable_by_key(|range| range.start);
     }
     pub fn delete_oldest(&self, count: u64) -> Range<u64> {
         let end = self.acknowledged.load(Ordering::Acquire);

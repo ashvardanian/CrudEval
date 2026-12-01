@@ -20,7 +20,7 @@ pub use crate::backend::{
 /// Version of the report layout, bumped when a field changes meaning.
 const REPORT_SCHEMA_VERSION: u32 = 3;
 /// Version of the adapters' observable behaviour, recorded in each report.
-const ADAPTER_REVISION: u32 = 2;
+const ADAPTER_REVISION: u32 = 3;
 /// Version of the data-directory identity, bumped when its inputs change.
 const IDENTITY_VERSION: u32 = 4;
 /// Version of the `.crudeval` manifest layout.
@@ -185,7 +185,7 @@ use std::{
     fmt,
     hash::{BuildHasher, Hasher, RandomState},
     num::{NonZeroU16, NonZeroUsize},
-    ops::RangeInclusive,
+    ops::{Range, RangeInclusive},
     sync::{
         atomic::{AtomicBool, Ordering},
         Barrier, OnceLock,
@@ -194,6 +194,7 @@ use std::{
 };
 
 use crate::{
+    backend::CONFLICT,
     data::{derive_seed, KeySpace, RandomGenerator},
     measure::{ResourceSampler, WorkloadMeasurements},
     workload::{Operation, Workload},
@@ -458,6 +459,10 @@ struct DataManifest {
     identity: String,
     floor: u64,
     next: u64,
+    #[serde(default)]
+    aborted: Vec<Range<u64>>,
+    #[serde(default)]
+    survivors: Vec<Range<u64>>,
     dirty: bool,
 }
 
@@ -603,6 +608,8 @@ fn run_benchmarks(
                     identity,
                     floor: 0,
                     next: 0,
+                    aborted: Vec::new(),
+                    survivors: Vec::new(),
                     dirty: true,
                 };
                 manifest.write(&path)?;
@@ -666,7 +673,7 @@ fn run_benchmarks(
                     "benchmark worker threads; excludes engine background threads and servers".into(),
                 );
             }
-            let keyspace = KeySpace::restore(manifest.floor..manifest.next)?;
+            let keyspace = KeySpace::restore(manifest.floor..manifest.next, &manifest.aborted, &manifest.survivors)?;
             let model = model::RecordGenerator::new(
                 args.data_model,
                 &keys,
@@ -680,8 +687,8 @@ fn run_benchmarks(
                 engine, args.data_model
             );
             eprintln!(
-                "{:<36} {:>13} {:>12} {:>10}",
-                "workload", "entries/s", "p99 (µs)", "missing"
+                "{:<36} {:>13} {:>12} {:>10} {:>10}",
+                "workload", "entries/s", "p99 (µs)", "missing", "aborted"
             );
             for (index, workload) in workloads.iter().enumerate() {
                 let mut reopen_flush_seconds = 0.0;
@@ -766,15 +773,19 @@ fn run_benchmarks(
                     let live = keyspace.live();
                     manifest.floor = live.start;
                     manifest.next = live.end;
+                    keyspace.aborted(&mut manifest.aborted);
+                    keyspace.survivors(&mut manifest.survivors);
                     manifest.dirty = false;
                     manifest.write(&path)?;
                 }
                 phase.disk_bytes = backend.disk_bytes()?;
                 phase.server_usage = backend.server_usage()?;
                 let p99 = phase.latency.values().map(|l| l.p99_ns).max().unwrap_or(0) as f64 / 1000.0;
+                let aborted =
+                    100.0 * phase.aborted as f64 / (phase.entries + phase.missing + phase.aborted).max(1) as f64;
                 eprintln!(
-                    "{:<36} {:>13.0} {:>12.1} {:>10} {}",
-                    workload.name, phase.throughput, p99, phase.missing, phase.status
+                    "{:<36} {:>13.0} {:>12.1} {:>10} {:>9.1}% {}",
+                    workload.name, phase.throughput, p99, phase.missing, aborted, phase.status
                 );
                 let error = if phase.status == "failed" {
                     phase.error.clone()
@@ -833,6 +844,13 @@ fn execute_phase(
     let start = OnceLock::new();
     let cancelled = AtomicBool::new(false);
     let sampler = ResourceSampler::start();
+    let mut scan_ranges = Vec::new_in(System);
+    if workload.operations[0].0 == Operation::FullScan {
+        keyspace.survivors(&mut scan_ranges);
+        scan_ranges.push(keyspace.live());
+        scan_ranges.retain(|range: &Range<u64>| !range.is_empty());
+    }
+    let scan_ranges = scan_ranges.as_slice();
     let result = std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity_in(threads, System);
         for thread in 0..threads {
@@ -841,10 +859,12 @@ fn execute_phase(
             let cancelled = &cancelled;
             handles.push(scope.spawn(move || {
                 let session = backend.session();
-                let live = keyspace.live();
                 let total = match workload.operations[0].0 {
                     Operation::BulkLoad | Operation::Ingest => args.records[0],
-                    Operation::FullScan => live.end - live.start,
+                    Operation::FullScan => {
+                        let span = scan_span(scan_ranges);
+                        span.end - span.start
+                    }
                     _ => budget,
                 };
                 let target = total / threads as u64 + u64::from((thread as u64) < total % threads as u64);
@@ -871,6 +891,7 @@ fn execute_phase(
                         workload,
                         keyspace,
                         model,
+                        scan_ranges,
                         budget,
                         time_limit,
                         thread,
@@ -1023,7 +1044,7 @@ impl WorkerRecords {
         generator: &model::RecordGenerator,
         keys: &[Key],
         operation: Operation,
-        floor: u64,
+        targets: model::Targets<'_>,
         rng: &mut RandomGenerator,
     ) -> Result<()> {
         let updating = operation == Operation::Update;
@@ -1070,7 +1091,7 @@ impl WorkerRecords {
             } => {
                 if updating {
                     for (index, &key) in keys.iter().enumerate() {
-                        patches[index] = generator.graph_patch(key, rng.next_u64(), floor, scratch);
+                        patches[index] = generator.graph_patch(key, rng.next_u64(), targets, scratch);
                     }
                 } else {
                     let mut out = input.as_output();
@@ -1078,7 +1099,7 @@ impl WorkerRecords {
                         generator.fill_vertex(
                             key,
                             if operation.loads() { 0 } else { rng.next_u64() },
-                            floor,
+                            targets,
                             scratch,
                             &mut out,
                         )?;
@@ -1088,7 +1109,7 @@ impl WorkerRecords {
         }
         Ok(())
     }
-    fn modify(&mut self, generator: &model::RecordGenerator, keys: &[Key], floor: u64) -> Result<()> {
+    fn modify(&mut self, generator: &model::RecordGenerator, keys: &[Key], targets: model::Targets<'_>) -> Result<()> {
         match self {
             Self::KeyValue { input, output } => {
                 let values = output.as_input();
@@ -1117,7 +1138,7 @@ impl WorkerRecords {
                 for (index, &key) in keys.iter().enumerate() {
                     let version =
                         model::next_version(values.get(index).ok_or("missing read-modify-write vertex")?.version);
-                    patches[index] = generator.graph_patch(key, version, floor, scratch);
+                    patches[index] = generator.graph_patch(key, version, targets, scratch);
                 }
             }
         }
@@ -1176,7 +1197,7 @@ impl WorkerRecords {
         generator: &model::RecordGenerator,
         keys: &[Key],
         affected: usize,
-        floor: u64,
+        targets: model::Targets<'_>,
         verify: bool,
     ) -> Result<()> {
         let (rows, found) = match self {
@@ -1207,7 +1228,7 @@ impl WorkerRecords {
                 if verify {
                     for (index, &key) in keys.iter().enumerate().take(rows.len()) {
                         if let Some(value) = rows.get(index) {
-                            generator.verify_vertex(key, value, floor, scratch)?;
+                            generator.verify_vertex(key, value, targets, scratch)?;
                         }
                     }
                 }
@@ -1315,11 +1336,40 @@ impl WorkerBuffers {
         }
     }
 }
-#[derive(Default)]
-struct PendingCounts {
+/// A transaction group's counts and key ranges, published on commit or recorded aborted.
+struct PendingGroup {
     entries: u64,
     missing: u64,
     bytes: u64,
+    inserts: Vec<Range<u64>, System>,
+    deletes: Vec<Range<u64>, System>,
+}
+
+impl PendingGroup {
+    fn stage(&mut self, inserted: Range<u64>, deleted: Range<u64>) -> Result<()> {
+        if !inserted.is_empty() {
+            self.inserts.try_reserve(1).map_err(|error| error.to_string())?;
+            self.inserts.push(inserted);
+        }
+        if !deleted.is_empty() {
+            self.deletes.try_reserve(1).map_err(|error| error.to_string())?;
+            self.deletes.push(deleted);
+        }
+        Ok(())
+    }
+    fn clear(&mut self) {
+        (self.entries, self.missing, self.bytes) = (0, 0, 0);
+        self.inserts.clear();
+        self.deletes.clear();
+    }
+}
+
+/// The ordinals from the first scan range's start to the last one's end.
+fn scan_span(scan_ranges: &[Range<u64>]) -> Range<u64> {
+    scan_ranges
+        .first()
+        .zip(scan_ranges.last())
+        .map_or(0..0, |(first, last)| first.start..last.end)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1329,6 +1379,7 @@ fn run_worker(
     workload: &Workload,
     keyspace: &KeySpace,
     generator: &model::RecordGenerator,
+    scan_ranges: &[Range<u64>],
     budget: u64,
     time_limit: Option<Duration>,
     thread: usize,
@@ -1340,19 +1391,40 @@ fn run_worker(
     let bulk_load = workload.operations[0].0.loads();
     let full_scan = workload.operations[0].0 == Operation::FullScan;
     let mut snapshot = keyspace.live();
+    let span = scan_span(scan_ranges);
     let total = if bulk_load {
         args.records[0]
     } else if full_scan {
-        snapshot.end - snapshot.start
+        span.end - span.start
     } else {
         budget
     };
     let target = total / threads + u64::from((thread as u64) < total % threads);
-    let mut scan_start = snapshot.start + (total / threads) * thread as u64 + (thread as u64).min(total % threads);
+    let origin = if full_scan { span.start } else { snapshot.start };
+    let mut scan_start = origin + (total / threads) * thread as u64 + (thread as u64).min(total % threads);
     let scan_end = scan_start + target;
     let timed = time_limit.filter(|_| !bulk_load && !full_scan);
     let mut rng = RandomGenerator::new(derive_seed(args.seed.into(), &workload.name, thread));
-    let mut pending = PendingCounts::default();
+    let mut pending = PendingGroup {
+        entries: 0,
+        missing: 0,
+        bytes: 0,
+        inserts: Vec::new_in(System),
+        deletes: Vec::new_in(System),
+    };
+    let mut aborted = Vec::new_in(System);
+    if full_scan {
+        keyspace.aborted(&mut aborted);
+    }
+    let written = |ordinal: &u64| {
+        let next = aborted.partition_point(|hole: &Range<u64>| hole.end <= *ordinal);
+        aborted.get(next).is_none_or(|hole| *ordinal < hole.start)
+    };
+    let graph = args.data_model == DataModel::Graph;
+    let mut survivors = Vec::new_in(System);
+    if graph {
+        keyspace.survivors(&mut survivors);
+    }
     let mut attempted = 0;
     let mut calls = 0u64;
     let mut transaction_calls = 0;
@@ -1402,7 +1474,14 @@ fn run_worker(
             let operation = workload.choose(&mut rng);
             if calls.is_multiple_of(256) {
                 snapshot = keyspace.live();
+                if graph {
+                    keyspace.survivors(&mut survivors);
+                }
             }
+            let targets = model::Targets {
+                floor: snapshot.start,
+                survivors: &survivors,
+            };
             let batch = if operation == Operation::RangeRead {
                 workload.range_size.as_ref().map_or(workload.batch_size, |range| {
                     *range.start() + rng.below((range.end() - range.start() + 1) as u64) as usize
@@ -1417,29 +1496,34 @@ fn run_worker(
                 count = count.min(target - attempted);
             }
             buffers.keys.clear();
+            let mut reserved = 0..0;
+            let mut deleted = 0..0;
             if operation == Operation::Insert || operation.loads() {
-                let range = keyspace.reserve(thread, count)?;
-                if range.end > generator.keys().capacity() {
+                reserved = keyspace.reserve(thread, count)?;
+                if reserved.end > generator.keys().capacity() {
                     return Err(format!("keys end at ordinal {}", generator.keys().capacity()));
                 }
                 buffers
                     .keys
-                    .extend(range.map(|ordinal| generator.keys().encode(ordinal)));
+                    .extend(reserved.clone().map(|ordinal| generator.keys().encode(ordinal)));
             } else if operation == Operation::Delete {
-                buffers.keys.extend(
-                    keyspace
-                        .delete_oldest(count)
-                        .map(|ordinal| generator.keys().encode(ordinal)),
-                );
+                deleted = keyspace.delete_oldest(count);
+                buffers
+                    .keys
+                    .extend(deleted.clone().map(|ordinal| generator.keys().encode(ordinal)));
                 count = buffers.keys.len() as u64;
                 if count == 0 {
                     break;
                 }
             } else if full_scan {
-                if scan_start >= scan_end {
+                let next = scan_ranges.partition_point(|range| range.end <= scan_start);
+                let Some(range) = scan_ranges.get(next).filter(|range| range.start < scan_end) else {
                     break;
-                }
-                count = count.min(scan_end - scan_start);
+                };
+                let first = scan_start.max(range.start);
+                attempted += first - scan_start;
+                scan_start = first;
+                count = count.min(range.end.min(scan_end) - scan_start);
                 buffers.keys.push(generator.keys().encode(scan_start));
             } else {
                 let live_count = snapshot.end - snapshot.start;
@@ -1489,7 +1573,17 @@ fn run_worker(
             if matches!(operation, Operation::Insert | Operation::Update) || operation.loads() {
                 buffers
                     .records
-                    .prepare(generator, &buffers.keys, operation, snapshot.start, &mut rng)?;
+                    .prepare(generator, &buffers.keys, operation, targets, &mut rng)?;
+            }
+            let limit = match full_scan {
+                true => (scan_start..scan_start + count).filter(written).count() as u64,
+                false => count,
+            };
+            if full_scan && limit == 0 {
+                buffers.measurements.publish(start.elapsed(), 0, count, 0);
+                scan_start += count;
+                attempted += count;
+                continue;
             }
             if args.calls_per_transaction.is_some() && !in_transaction {
                 session.transaction().begin()?;
@@ -1514,13 +1608,13 @@ fn run_worker(
                             generator,
                             &buffers.keys,
                             found,
-                            snapshot.start,
+                            targets,
                             args.verify == Verify::Values,
                         ))?;
                         if found != buffers.keys.len() {
                             return Ok(0);
                         }
-                        buffers.records.modify(generator, &buffers.keys, snapshot.start)?;
+                        buffers.records.modify(generator, &buffers.keys, targets)?;
                         let before = Instant::now();
                         let result = buffers.records.write(&mut session, &buffers.keys, Operation::Update);
                         storage_time += before.elapsed();
@@ -1539,7 +1633,7 @@ fn run_worker(
                         } else {
                             buffers
                                 .records
-                                .range_read(&mut session, buffers.keys[0], count as usize, &mut keys)
+                                .range_read(&mut session, buffers.keys[0], limit as usize, &mut keys)
                         };
                         scan_count = keys.len();
                         result
@@ -1554,7 +1648,25 @@ fn run_worker(
                 call_start.elapsed()
             };
             buffers.measurements.record_attempt(operation, latency)?;
-            let affected = call? as u64;
+            let affected = match call {
+                Err(error) if error == CONFLICT => {
+                    buffers.measurements.aborted += count;
+                    if in_transaction {
+                        session.transaction().rollback()?;
+                        in_transaction = false;
+                        transaction_calls = 0;
+                    }
+                    pending.stage(reserved, deleted)?;
+                    abort_group(keyspace, thread, &mut pending, &mut buffers.measurements)?;
+                    if full_scan {
+                        scan_start += count;
+                    }
+                    attempted += count;
+                    calls += 1;
+                    continue;
+                }
+                call => call? as u64,
+            };
             if affected > count {
                 return Err("backend returned more entries than requested".into());
             }
@@ -1566,7 +1678,7 @@ fn run_worker(
                     generator,
                     &buffers.keys,
                     affected as usize,
-                    snapshot.start,
+                    targets,
                     args.verify == Verify::Values,
                 ))?;
             }
@@ -1588,12 +1700,10 @@ fn run_worker(
                         return Err("range keys must be unique, ascending, and at least start".into());
                     }
                     if full_scan
-                        && keys.iter().enumerate().any(|(index, &key)| {
-                            generator
-                                .keys()
-                                .decode(key)
-                                .is_none_or(|ordinal| ordinal != scan_start + index as u64 || ordinal >= scan_end)
-                        })
+                        && !keys
+                            .iter()
+                            .map(|&key| generator.keys().decode(key))
+                            .eq((scan_start..scan_start + count).filter(written).map(Some))
                     {
                         return Err("full scan crossed its shard or skipped an existing key".into());
                     }
@@ -1601,15 +1711,15 @@ fn run_worker(
                         generator,
                         keys,
                         affected as usize,
-                        snapshot.start,
+                        targets,
                         args.verify == Verify::Values,
                     ))?;
                 }
                 if full_scan {
-                    if affected != count {
+                    if affected != limit {
                         return Err("full scan ended before expected record count".into());
                     }
-                    scan_start = scan_start.checked_add(affected).ok_or("scan key overflow")?;
+                    scan_start = scan_start.checked_add(count).ok_or("scan key overflow")?;
                 }
             }
             let bytes = if affected == 0
@@ -1621,6 +1731,7 @@ fn run_worker(
                 buffers.records.bytes(operation, affected as usize)
             };
             if args.calls_per_transaction.is_some() {
+                pending.stage(reserved, deleted)?;
                 pending.entries += affected;
                 pending.missing += count - affected;
                 pending.bytes += bytes;
@@ -1687,21 +1798,43 @@ fn run_worker(
     }
     buffers.measurements
 }
+/// Records a group a concurrent transaction beat: its entries aborted, its inserts unwritten, its deletes alive.
+fn abort_group(
+    keyspace: &KeySpace,
+    thread: usize,
+    pending: &mut PendingGroup,
+    measurements: &mut WorkloadMeasurements,
+) -> Result<()> {
+    measurements.aborted += pending.entries + pending.missing;
+    if !pending.deletes.is_empty() {
+        keyspace.survive(&pending.deletes);
+    }
+    if !pending.inserts.is_empty() {
+        keyspace.abort(thread, &pending.inserts)?;
+    }
+    pending.clear();
+    Ok(())
+}
+/// Commits the group, or records it aborted when a concurrent transaction beats the commit.
 fn commit(
     session: &mut WorkerSession<'_>,
     keyspace: &KeySpace,
     thread: usize,
-    pending: &mut PendingCounts,
+    pending: &mut PendingGroup,
     measurements: &mut WorkloadMeasurements,
     start: Instant,
 ) -> Result<()> {
     let before = Instant::now();
     let result = session.transaction().commit();
     measurements.record_commit(before.elapsed())?;
+    if result.as_ref().is_err_and(|error| error == CONFLICT) {
+        let _ = session.transaction().rollback();
+        return abort_group(keyspace, thread, pending, measurements);
+    }
     result?;
     keyspace.acknowledge(thread)?;
     measurements.publish(start.elapsed(), pending.entries, pending.missing, pending.bytes);
-    *pending = PendingCounts::default();
+    pending.clear();
     Ok(())
 }
 
@@ -1726,7 +1859,8 @@ mod tests {
     struct Memory {
         rows: Arc<Mutex<BTreeMap<Key, Vec<u8>>>>,
         commits: Arc<AtomicUsize>,
-        fail_commit: bool,
+        commit_error: Option<&'static str>,
+        conflict: Option<Key>,
         corrupt: bool,
         ranges: bool,
         data_dirs: bool,
@@ -1782,6 +1916,9 @@ mod tests {
     }
     impl BackendSession for MemorySession<'_> {
         fn insert(&mut self, keys: &[Key], values: &backend::RecordInput<'_>) -> Result<usize> {
+            if self.backend.conflict.is_some_and(|key| keys.contains(&key)) {
+                return Err(CONFLICT.into());
+            }
             for (index, &key) in keys.iter().enumerate() {
                 if self.get(&key).is_some() {
                     return Err("duplicate insert".into());
@@ -1816,6 +1953,9 @@ mod tests {
             Ok(found)
         }
         fn delete(&mut self, keys: &[Key]) -> Result<usize> {
+            if self.backend.conflict.is_some_and(|key| keys.contains(&key)) {
+                return Err(CONFLICT.into());
+            }
             let mut found = 0;
             for &key in keys {
                 if self.get(&key).is_some() {
@@ -1847,8 +1987,8 @@ mod tests {
             Ok(())
         }
         fn commit(&mut self) -> Result<()> {
-            if self.backend.fail_commit {
-                return Err("commit failed".into());
+            if let Some(error) = self.backend.commit_error {
+                return Err(error.into());
             }
             std::thread::sleep(Duration::from_millis(5));
             let pending = self.pending.take().unwrap();
@@ -1897,33 +2037,52 @@ mod tests {
     }
     #[test]
     fn small_budgets_preserve_insert_uniqueness_and_scan_shards() {
-        let backend = Memory {
-            ranges: true,
-            ..Default::default()
-        };
         let args = args(&["--threads", "4"]);
-        let keys = KeySpace::new(0);
         let model = model();
-        let loaded = phase(&backend, &args, "bulk-load", &keys, &model, 1);
-        assert_eq!((loaded.entries, loaded.failed), (7, 0));
-        assert_eq!(keys.live(), 0..7);
-        let read = phase(&backend, &args, "batch-read-256", &keys, &model, 2);
-        assert_eq!((read.entries, read.calls), (2, 2));
-        let scan = phase(&backend, &args, "full-scan", &keys, &model, 1);
-        assert_eq!((scan.entries, scan.missing, scan.failed), (7, 0, 0));
+        for conflict in [None, Some(model.keys().encode(0))] {
+            let backend = Memory {
+                ranges: true,
+                conflict,
+                ..Default::default()
+            };
+            let keys = KeySpace::new(0);
+            let loaded = phase(&backend, &args, "bulk-load", &keys, &model, 1);
+            assert_eq!((loaded.entries + loaded.aborted, loaded.failed), (7, 0));
+            assert_eq!(loaded.aborted > 0, conflict.is_some());
+            assert_eq!(keys.live(), 0..7);
+            let read = phase(&backend, &args, "batch-read-256", &keys, &model, 2);
+            assert_eq!((read.entries + read.missing, read.calls), (2, 2));
+            let mut aborted = Vec::new();
+            keys.aborted(&mut aborted);
+            let manifest: DataManifest = serde_json::from_value(serde_json::json!({
+                "format": MANIFEST_FORMAT, "identity": "", "floor": 0, "next": 7, "aborted": aborted, "dirty": false,
+            }))
+            .unwrap();
+            let keys =
+                KeySpace::restore(manifest.floor..manifest.next, &manifest.aborted, &manifest.survivors).unwrap();
+            let scan = phase(&backend, &args, "full-scan", &keys, &model, 1);
+            assert_eq!(
+                (scan.entries, scan.missing, scan.failed),
+                (loaded.entries, loaded.aborted, 0)
+            );
+        }
     }
     #[test]
     fn transactions_publish_after_commit_and_failed_commits_publish_nothing() {
         let args = args(&["--calls-per-transaction", "2", "--threads", "1"]);
         let model = model();
-        for fail_commit in [false, true] {
+        for commit_error in [None, Some("commit failed"), Some(CONFLICT)] {
             let backend = Memory {
-                fail_commit,
+                commit_error,
                 ..Default::default()
             };
             let keys = KeySpace::new(0);
             let result = phase(&backend, &args, "bulk-load-2", &keys, &model, 7);
-            if fail_commit {
+            if commit_error == Some(CONFLICT) {
+                assert_eq!((result.entries, result.aborted, result.failed), (0, 7, 0));
+                assert_eq!(keys.live(), 0..7);
+                assert!(backend.rows.lock().unwrap().is_empty());
+            } else if commit_error.is_some() {
                 assert_eq!((result.entries, result.failed, result.aborted), (0, 1, 4));
                 assert_eq!(result.calls, 3);
                 assert_eq!(result.latency["commit"].count, 1);
@@ -1938,6 +2097,17 @@ mod tests {
                 assert_eq!(keys.live(), 0..7);
             }
         }
+        let backend = Memory {
+            conflict: Some(model.keys().encode(2)),
+            ..Default::default()
+        };
+        let keys = KeySpace::new(0);
+        let result = phase(&backend, &args, "bulk-load-2", &keys, &model, 7);
+        assert_eq!((result.entries, result.aborted, result.failed), (3, 4, 0));
+        assert_eq!(keys.live(), 0..7);
+        let rows = backend.rows.lock().unwrap();
+        assert!((0..4).all(|ordinal| !rows.contains_key(&model.keys().encode(ordinal))));
+        assert_eq!(rows.len(), 3);
     }
     #[test]
     fn read_modify_write_increments_observed_version_and_detects_corruption() {
@@ -1983,6 +2153,44 @@ mod tests {
         args.workloads = workloads("full-scan,batch-insert-1");
         run(args.clone(), (), &[], |_, _| Ok(Box::new_in(backend.clone(), System))).unwrap();
         assert_eq!(backend.rows.lock().unwrap().len(), 9);
+        args.workloads = workloads("delete-oldest");
+        let conflicted = Memory {
+            conflict: Some(args.key_type.encode(2)),
+            ..backend.clone()
+        };
+        run(args.clone(), (), &[], |_, _| {
+            Ok(Box::new_in(conflicted.clone(), System))
+        })
+        .unwrap();
+        let rows = backend
+            .rows
+            .lock()
+            .unwrap()
+            .keys()
+            .filter_map(|&key| args.key_type.decode(key))
+            .collect::<Vec<_>>();
+        assert_eq!(rows, (2..=2).chain(4..11).collect::<Vec<_>>());
+        args.workloads = workloads("full-scan");
+        let mut scanned = args.clone();
+        scanned.output = temp.path().join("scanned");
+        run(scanned.clone(), (), &[], |_, _| {
+            Ok(Box::new_in(backend.clone(), System))
+        })
+        .unwrap();
+        let path = std::fs::read_dir(&scanned.output)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let report: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(
+            (
+                report["phases"][0]["entries"].as_u64(),
+                report["phases"][0]["missing"].as_u64()
+            ),
+            (Some(8), Some(0))
+        );
         assert!(run(args.clone(), "different-server", &[], |_, _| Ok(Box::new_in(
             backend.clone(),
             System
@@ -1991,7 +2199,7 @@ mod tests {
         .contains("no existing"));
         args.workloads = workloads("batch-insert-1");
         args.calls_per_transaction = Some(1);
-        backend.fail_commit = true;
+        backend.commit_error = Some("commit failed");
         assert!(run(args.clone(), (), &[], |_, _| Ok(Box::new_in(backend.clone(), System))).is_err());
         args.workloads = workloads("read");
         assert!(run(args, (), &[], |_, _| Ok(Box::new_in(backend.clone(), System)))

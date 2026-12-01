@@ -1,6 +1,6 @@
 //! Deterministic typed records and allocation-free payload verification.
 
-use std::ops::RangeInclusive;
+use std::ops::{Range, RangeInclusive};
 
 use crate::{
     backend::{
@@ -72,20 +72,20 @@ impl<'a> RecordGenerator<'a> {
         &self,
         key: Key,
         version: u64,
-        floor: u64,
+        targets: Targets<'_>,
         scratch: &mut [GraphEdge],
         output: &mut GraphOutput<'_>,
     ) -> Result<()> {
         let version = version & i64::MAX as u64;
-        let count = self.edges(key, version, floor, scratch);
+        let count = self.edges(key, version, targets, scratch);
         output.push(Some(VertexRef {
             version,
             edges: &scratch[..count],
         }))
     }
-    pub fn graph_patch(&self, key: Key, version: u64, floor: u64, scratch: &mut [GraphEdge]) -> GraphPatch {
+    pub fn graph_patch(&self, key: Key, version: u64, targets: Targets<'_>, scratch: &mut [GraphEdge]) -> GraphPatch {
         let version = version & i64::MAX as u64;
-        let count = self.edges(key, version, floor, scratch);
+        let count = self.edges(key, version, targets, scratch);
         GraphPatch {
             version,
             neighbor: scratch[..count]
@@ -103,17 +103,23 @@ impl<'a> RecordGenerator<'a> {
         }
         self.pool.as_ref().unwrap().verify_hex(key, value.payload)
     }
-    pub fn verify_vertex(&self, key: Key, value: VertexRef<'_>, floor: u64, scratch: &mut [GraphEdge]) -> Result<()> {
+    pub fn verify_vertex(
+        &self,
+        key: Key,
+        value: VertexRef<'_>,
+        targets: Targets<'_>,
+        scratch: &mut [GraphEdge],
+    ) -> Result<()> {
         if value.version > i64::MAX as u64 {
             return Err("invalid graph version".into());
         }
-        let count = self.edges(key, value.version, floor, scratch);
+        let count = self.edges(key, value.version, targets, scratch);
         if value.edges != &scratch[..count] {
             return Err("vertex adjacency mismatch".into());
         }
         Ok(())
     }
-    pub fn edges(&self, key: Key, version: u64, floor: u64, output: &mut [GraphEdge]) -> usize {
+    pub fn edges(&self, key: Key, version: u64, targets: Targets<'_>, output: &mut [GraphEdge]) -> usize {
         let source = self.keys.decode(key).expect("graph keys come from this run's ordinals");
         graph_neighbors(self.seed, self.keys, source, version, self.records, self.degree, output);
         let mut count = 0;
@@ -121,13 +127,25 @@ impl<'a> RecordGenerator<'a> {
             if self
                 .keys
                 .decode(output[index].target)
-                .is_some_and(|target| target >= floor)
+                .is_some_and(|target| targets.contains(target))
             {
                 output[count] = output[index];
                 count += 1;
             }
         }
         count
+    }
+}
+/// The ordinals an edge may still point at: the floor and above, plus deletes a conflict left alive, sorted.
+#[derive(Clone, Copy)]
+pub struct Targets<'a> {
+    pub floor: u64,
+    pub survivors: &'a [Range<u64>],
+}
+impl Targets<'_> {
+    fn contains(&self, ordinal: u64) -> bool {
+        let next = self.survivors.partition_point(|range| range.end <= ordinal);
+        ordinal >= self.floor || self.survivors.get(next).is_some_and(|range| range.start <= ordinal)
     }
 }
 pub fn next_version(version: u64) -> u64 {
@@ -230,12 +248,16 @@ mod tests {
         graph_neighbors(43, &Keys::Generated(KeyType::U64), 4, 0, 100, 8, &mut after);
         assert_ne!(before, after);
         let mut rows = GraphBatch::new_in(1, 8, System);
+        let targets = Targets {
+            floor: 20,
+            survivors: &[],
+        };
         generator
-            .fill_vertex(key, 19, 20, &mut before, &mut rows.as_output())
+            .fill_vertex(key, 19, targets, &mut before, &mut rows.as_output())
             .unwrap();
         let input = rows.as_input();
         let vertex = input.get(0).unwrap();
-        generator.verify_vertex(key, vertex, 20, &mut after).unwrap();
+        generator.verify_vertex(key, vertex, targets, &mut after).unwrap();
         assert!(vertex.edges.iter().all(|e| e.target.as_u128() >= 20));
         for (i, edge) in vertex.edges.iter().enumerate() {
             assert_ne!(edge.target, key);
@@ -250,7 +272,7 @@ mod tests {
                     version: vertex.version,
                     edges: &damaged
                 },
-                20,
+                targets,
                 &mut after
             )
             .is_err());
@@ -288,6 +310,10 @@ mod tests {
             slot: 0,
             target: Key::nil(),
         }; 4];
+        let everything = Targets {
+            floor: 0,
+            survivors: &[],
+        };
         crate::backend::tests::assert_no_global_allocations(|| {
             for index in 0..100 {
                 let key = Key::from_u128(index);
@@ -297,10 +323,10 @@ mod tests {
                     .unwrap();
                 docs.verify_document(key, documents.as_input().get(0).unwrap()).unwrap();
                 graph
-                    .fill_vertex(key, index as u64, 0, &mut edges, &mut vertices.as_output())
+                    .fill_vertex(key, index as u64, everything, &mut edges, &mut vertices.as_output())
                     .unwrap();
                 graph
-                    .verify_vertex(key, vertices.as_input().get(0).unwrap(), 0, &mut edges)
+                    .verify_vertex(key, vertices.as_input().get(0).unwrap(), everything, &mut edges)
                     .unwrap();
             }
         });
