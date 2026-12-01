@@ -522,11 +522,13 @@ impl UStoreSession<'_> {
     }
     fn read_vertices(&mut self, output: &mut GraphOutput<'_>) -> Result<usize> {
         output.clear();
-        let head = self.backend.head(&self.executor);
-        let versions = head
+        // A vertex's version must match its outgoing edges.
+        let snapshot = self.backend.database.snapshot().map_err(|e| e.to_string())?;
+        let view = snapshot.on(&self.executor);
+        let versions = view
             .read(self.backend.records, self.keys.as_slice(), &mut self.arena)
             .map_err(|e| e.to_string())?;
-        let neighborhoods = head
+        let neighborhoods = view
             .graph_read_edges(
                 self.backend.edges,
                 self.keys.as_slice(),
@@ -828,9 +830,11 @@ impl GraphSession for UStoreSession<'_> {
     }
     fn expand_neighbors(&mut self, start: Key, limit: usize, keys: &mut KeysOutput<'_>) -> Result<usize> {
         keys.clear();
-        let head = self.backend.head(&self.executor);
+        // Both hops read one stamp, so a rewire between them can't join edges that never coexisted.
+        let snapshot = self.backend.database.snapshot().map_err(|e| e.to_string())?;
+        let view = snapshot.on(&self.executor);
         let origin = to_store(&start);
-        let first = head
+        let first = view
             .graph_read_edges(
                 self.backend.edges,
                 [origin],
@@ -840,7 +844,7 @@ impl GraphSession for UStoreSession<'_> {
             .map_err(|e| e.to_string())?;
         self.found.clear();
         self.found.extend(first.edges().iter().map(|edge| edge.target));
-        let second = head
+        let second = view
             .graph_read_edges(
                 self.backend.edges,
                 self.found.as_slice(),
@@ -973,6 +977,54 @@ mod tests {
             let directory = tempfile::tempdir().unwrap();
             crudeval::assert_document_contract!(&opened(engine, DataModel::Documents, &directory));
         }
+    }
+
+    #[test]
+    fn graph_read_keeps_version_and_edges_together() {
+        let directory = tempfile::tempdir().unwrap();
+        let backend = opened(Engine::RAM, DataModel::Graph, &directory);
+        let source = Key::from_u128(1);
+        let targets = [Key::from_u128(2), Key::from_u128(3)];
+        let input = GraphInput {
+            versions: &[0],
+            edges: &[GraphEdge {
+                slot: 0,
+                target: targets[0],
+            }],
+            ends: &[1],
+            found: &[true],
+        };
+        let mut session = backend.session().unwrap();
+        let reader = session.graph().unwrap();
+        assert_eq!(reader.insert(&[source], &input).unwrap(), 1);
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                let session = backend.session();
+                start.wait();
+                let mut session = session.unwrap();
+                let writer = session.graph().unwrap();
+                for version in 1..=1024 {
+                    let patch = GraphPatch {
+                        version,
+                        neighbor: Some(targets[(version & 1) as usize]),
+                    };
+                    assert_eq!(writer.update(&[source], &[patch]).unwrap(), 1);
+                }
+            });
+            start.wait();
+            let mut output = crudeval::backend::GraphBatch::new(1, 1);
+            for _ in 0..1024 {
+                assert_eq!(reader.read(&[source], &mut output.as_output()).unwrap(), 1);
+                let input = output.as_input();
+                let vertex = input.get(0).unwrap();
+                let expected = GraphEdge {
+                    slot: 0,
+                    target: targets[(vertex.version & 1) as usize],
+                };
+                assert_eq!(vertex.edges, &[expected]);
+            }
+        });
     }
 
     #[test]
