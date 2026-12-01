@@ -121,7 +121,7 @@ turso = { version = "=0.8.1", optional = true, default-features = false }
 ureq = { version = "3", optional = true, default-features = false, features = [
     "json",
 ] }
-ustore = { version = "1.0.0-rc.1", git = "https://github.com/unum-cloud/UStore", optional = true, default-features = false, features = [
+ustore = { version = "1.0.0-rc.1", git = "https://github.com/unum-cloud/UStore", rev = "b6b12730a1121cdac7f33627fdee305e855bcbb2", optional = true, default-features = false, features = [
     "leveldb",
     "nvme",
     "rocksdb",
